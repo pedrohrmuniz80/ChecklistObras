@@ -1,34 +1,21 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { initializeApp } from 'firebase/app';
-import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged } from 'firebase/auth';
+import { signInWithEmailAndPassword, signOut, onAuthStateChanged } from 'firebase/auth';
 import {
-  getFirestore, collection, onSnapshot, addDoc, updateDoc, deleteDoc, doc, setDoc,
-  getDoc, getDocs, query, where, writeBatch, deleteField,
+  collection, onSnapshot, addDoc, updateDoc, doc, setDoc,
+  getDoc, getDocFromCache, query, where, writeBatch, deleteField, arrayUnion,
   orderBy, limit, startAfter, documentId
 } from 'firebase/firestore';
 import {
   Camera, CheckCircle, Circle, Trash2, FileText, ArrowLeft, BarChart3,
   Filter, Printer, Building2, LogOut, Pencil, Settings, X, Undo, MousePointer2,
-  PaintBucket, Image as ImageIcon, RotateCcw
+  PaintBucket, Image as ImageIcon, RotateCcw, Archive, WifiOff, UploadCloud
 } from 'lucide-react';
+import { auth, db, getDocsFresh } from './firebase';
 import './App.css';
 
 /* ------------------------------------------------------------------ *
  * Configuração
  * ------------------------------------------------------------------ */
-const firebaseConfig = {
-  apiKey:            process.env.REACT_APP_FB_API_KEY     || "AIzaSyCpHs7rK8IaU6bLOu9U5atqLe_Zk-PNkkE",
-  authDomain:        process.env.REACT_APP_FB_AUTH_DOMAIN || "check-list-obras.firebaseapp.com",
-  projectId:         process.env.REACT_APP_FB_PROJECT_ID  || "check-list-obras",
-  storageBucket:     process.env.REACT_APP_FB_BUCKET      || "check-list-obras.firebasestorage.app",
-  messagingSenderId: process.env.REACT_APP_FB_SENDER_ID   || "154186862082",
-  appId:             process.env.REACT_APP_FB_APP_ID      || "1:154186862082:web:8b12debd3789521894611b"
-};
-
-const app = initializeApp(firebaseConfig);
-const auth = getAuth(app);
-const db = getFirestore(app);
-
 const collectionPath = 'checklists';   // registro da vistoria (leve: só a miniatura)
 const photosPath = 'photos';           // foto em tamanho cheio, um documento por vistoria
 
@@ -131,6 +118,22 @@ const fitDocumentLimit = async (dataUrl) => {
   return out;
 };
 
+/* Junta o que está fixo no código com o que foi cadastrado no banco. Um
+ * cadastro com o mesmo ID vale por cima do fixo: é assim que as obras e
+ * etapas originais também podem ser renomeadas e arquivadas. */
+const mergeById = (base, custom) => {
+  const overrides = new Map(custom.map(c => [c.id, c]));
+  const baseIds = new Set(base.map(b => b.id));
+  return [
+    ...base.map(b => ({ ...b, ...(overrides.get(b.id) || {}) })),
+    ...custom.filter(c => !baseIds.has(c.id))
+  ];
+};
+const isBuiltInProject = (id) => INITIAL_PROJECTS.some(p => p.id === id);
+const isBuiltInStage = (id) => Object.values(STAGES).some(list => list.some(s => s.id === id));
+const sameName = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+const newItemId = () => doc(collection(db, collectionPath)).id;
+
 const isDataUrl = (value) => typeof value === 'string' && value.startsWith('data:');
 
 /* ------------------------------------------------------------------ *
@@ -222,6 +225,29 @@ export default function App() {
   const userEmail = (user?.email || '').toLowerCase();
   const lastUidRef = useRef(undefined);
 
+  const [newId, setNewId] = useState(null);        // ID do registro novo, definido antes de salvar
+  const [editMode, setEditMode] = useState(false); // lápis e lixeira em obras, etapas e locais
+  const [busy, setBusy] = useState('');
+  const [online, setOnline] = useState(navigator.onLine !== false);
+  const savingRef = useRef(false);
+
+  useEffect(() => {
+    const update = () => setOnline(navigator.onLine !== false);
+    window.addEventListener('online', update);
+    window.addEventListener('offline', update);
+    return () => {
+      window.removeEventListener('online', update);
+      window.removeEventListener('offline', update);
+    };
+  }, []);
+
+  // Pede ao navegador para não descartar os registros que ainda não subiram.
+  useEffect(() => {
+    if (user && navigator.storage && navigator.storage.persist) {
+      navigator.storage.persist().catch(() => {});
+    }
+  }, [user]);
+
   /* ---------------- Auth + listeners de cadastro ---------------- */
   useEffect(() => {
     let unsubs = [];
@@ -251,21 +277,33 @@ export default function App() {
 
       const email = loggedUser.email.toLowerCase();
 
-      let resolvedRole = EMAILS_GERENCIA.includes(email) ? 'manager' : 'partner';
-      let source = 'db';
-      try {
-        const roleSnap = await getDoc(doc(db, 'roles', email));
-        if (roleSnap.exists()) {
-          resolvedRole = roleSnap.data().role === 'manager' ? 'manager' : 'partner';
-        } else if (resolvedRole === 'manager') {
-          source = 'fallback';
+      const applyRole = (snap) => {
+        const inList = EMAILS_GERENCIA.includes(email);
+        if (snap && snap.exists()) {
+          setRole(snap.data().role === 'manager' ? 'manager' : 'partner');
+          setRoleSource('db');
+        } else {
+          setRole(inList ? 'manager' : 'partner');
+          setRoleSource(!snap ? 'error' : (inList ? 'fallback' : 'db'));
         }
-      } catch (e) {
-        console.warn('Não foi possível ler o perfil em /roles.', e);
-        source = 'error';
+      };
+      // Usa primeiro o perfil guardado no aparelho, para não travar a abertura
+      // com internet fraca, e confere com o servidor em seguida.
+      const roleRef = doc(db, 'roles', email);
+      const stillHere = () => auth.currentUser && auth.currentUser.uid === loggedUser.uid;
+      let savedRole = null;
+      try { savedRole = await getDocFromCache(roleRef); } catch (e) { /* primeira vez neste aparelho */ }
+      if (savedRole && savedRole.exists()) {
+        applyRole(savedRole);
+        getDoc(roleRef).then(snap => { if (stillHere()) applyRole(snap); }).catch(() => {});
+      } else {
+        let snap = null;
+        try { snap = await getDoc(roleRef); }
+        catch (e) { console.warn('Não foi possível ler o perfil em /roles.', e); }
+        if (!stillHere()) return;
+        applyRole(snap);
       }
-      setRole(resolvedRole);
-      setRoleSource(source);
+      if (!stillHere()) return;
 
       const arrived = new Set();
       const markArrived = (name) => {
@@ -299,13 +337,30 @@ export default function App() {
     return () => { unsubscribeAuth(); unsubs.forEach(u => u()); };
   }, []);
 
-  const ALL_PROJECTS = useMemo(() => [...INITIAL_PROJECTS, ...customProjects], [customProjects]);
+  const ALL_PROJECTS = useMemo(() => mergeById(INITIAL_PROJECTS, customProjects), [customProjects]);
+  const ACTIVE_PROJECTS = useMemo(() => ALL_PROJECTS.filter(p => !p.archived), [ALL_PROJECTS]);
+  const ARCHIVED_PROJECTS = useMemo(() => ALL_PROJECTS.filter(p => p.archived), [ALL_PROJECTS]);
 
   const visibleProjects = useMemo(() => (
     role === 'manager'
-      ? ALL_PROJECTS
-      : ALL_PROJECTS.filter(p => (projectAccess[p.id] || []).includes(userEmail))
-  ), [ALL_PROJECTS, projectAccess, role, userEmail]);
+      ? ACTIVE_PROJECTS
+      : ACTIVE_PROJECTS.filter(p => (projectAccess[p.id] || []).includes(userEmail))
+  ), [ACTIVE_PROJECTS, projectAccess, role, userEmail]);
+
+  const getStages = (projectId) => mergeById(
+    STAGES[projectId] || [], customStages.filter(s => s.projectId === projectId)
+  );
+  const getLocations = (stage) => {
+    if (!stage) return [];
+    const hidden = stage.hiddenLocations || [];
+    return Array.from(new Set([
+      ...(stage.locations || []).filter(l => !hidden.includes(l)),
+      ...customLocations.filter(l => l.stageId === stage.id).map(l => l.name)
+    ]));
+  };
+
+  // Obra arquivada abre só para consulta.
+  const readOnly = !!ALL_PROJECTS.find(p => p.id === selectedProject?.id)?.archived;
 
   const visibleIdsKey = useMemo(
     () => visibleProjects.map(p => p.id).sort().join('|'),
@@ -328,7 +383,7 @@ export default function App() {
         setItems([]); setItemsReady(true); return;
       }
       q = query(collection(db, collectionPath), where('projectId', '==', selectedProjectId));
-    } else if (role === 'manager') {
+    } else if (role === 'manager' && visibleIds.length > IN_QUERY_LIMIT) {
       q = collection(db, collectionPath);
     } else {
       if (visibleIds.length === 0) { setItems([]); setItemsReady(true); return; }
@@ -336,10 +391,11 @@ export default function App() {
     }
 
     setLoadingItems(true);
-    const unsub = onSnapshot(q, (snap) => {
+    const unsub = onSnapshot(q, { includeMetadataChanges: true }, (snap) => {
       setItems(
         snap.docs
-          .map(d => ({ id: d.id, ...d.data() }))
+          .map(d => ({ id: d.id, ...d.data(), pendingSync: d.metadata.hasPendingWrites }))
+          .filter(i => selectedProjectId || visibleIds.includes(i.projectId))
           .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
       );
       setLoadingItems(false);
@@ -374,7 +430,18 @@ export default function App() {
   useEffect(() => {
     if (!booted) return;
     const draft = readDraft();
-    if (draftHasContent(draft)) setPendingDraft(draft);
+    if (!draftHasContent(draft)) return;
+    (async () => {
+      // O app pode ter sido fechado logo depois de salvar: nesse caso o
+      // registro já existe e oferecer o rascunho criaria um item repetido.
+      if (draft.newId) {
+        try {
+          const saved = await getDocFromCache(doc(db, collectionPath, draft.newId));
+          if (saved.exists()) { clearDraft(); return; }
+        } catch (e) { /* não foi salvo */ }
+      }
+      setPendingDraft(draft);
+    })();
   }, [booted]);
 
   /* ---------------- Rascunho automático ----------------
@@ -382,17 +449,25 @@ export default function App() {
    * Guardar o formulário em disco transforma isso num aborrecimento
    * pequeno em vez de perder a vistoria inteira. */
   useEffect(() => {
-    if (view !== 'form') return;
+    if (view !== 'form' || saving) return;
+    // Só abrir um item para editar não gera rascunho.
+    if (editingItem && !photoDirty
+      && description === (editingItem.description || '')
+      && discipline === (editingItem.discipline || '')
+      && formProject === editingItem.projectId
+      && formStage === editingItem.stageId
+      && formLocation === editingItem.locationId) return;
     const timer = window.setTimeout(() => {
       writeDraft({
         formProject, formStage, formLocation,
-        description, discipline, photo,
+        description, discipline, photo, photoDirty,
         editingId: editingItem ? editingItem.id : null,
+        newId: editingItem ? null : newId,
         savedAt: new Date().toISOString()
       });
     }, 600);
     return () => window.clearTimeout(timer);
-  }, [view, formProject, formStage, formLocation, description, discipline, photo, editingItem]);
+  }, [view, formProject, formStage, formLocation, description, discipline, photo, photoDirty, editingItem, newId, saving]);
 
   /* ---------------- Câmera dentro do app ----------------
    * A câmera do sistema tira o app da tela, e é justamente aí que o
@@ -411,8 +486,8 @@ export default function App() {
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: 'environment' },
-            width: { ideal: 1920 },
-            height: { ideal: 1080 }
+            width: { ideal: 1280 },
+            height: { ideal: 960 }
           },
           audio: false
         });
@@ -571,6 +646,7 @@ export default function App() {
   const stopDrawing = () => {
     if (!isDrawingRef.current) return;
     isDrawingRef.current = false;
+    if (snapshotRef.current) { snapshotRef.current.width = 0; snapshotRef.current = null; }
     const snapshot = canvasRef.current.toDataURL('image/jpeg', 0.92);
     setDrawingHistory(prev => {
       const next = [...prev, snapshot];
@@ -604,11 +680,13 @@ export default function App() {
     setDescription(''); setDiscipline('');
     setFormProject(''); setFormStage(''); setFormLocation('');
     setLoadingPhoto(false);
+    setNewId(null);
     clearDraft();
   };
 
   const handleNewItem = () => {
     resetForm();
+    setNewId(newItemId());
     setFormProject(selectedProject?.id || '');
     setFormStage(selectedStage?.id || '');
     setFormLocation(selectedLocation || '');
@@ -625,6 +703,10 @@ export default function App() {
     setFormLocation(item.locationId !== 'Geral' ? item.locationId : '');
     setPhoto(null);
     setView('form');
+    await loadPhotoIntoForm(item);
+  };
+
+  const loadPhotoIntoForm = async (item) => {
     setLoadingPhoto(true);
     try {
       const full = await loadFullPhoto(item);
@@ -636,17 +718,33 @@ export default function App() {
     }
   };
 
-  const restoreDraft = (draft) => {
-    setEditingItem(null);
+  const restoreDraft = async (draft) => {
+    let original = null;
+    if (draft.editingId) {
+      try {
+        const snap = await getDoc(doc(db, collectionPath, draft.editingId));
+        if (!snap.exists()) {
+          alert('O item que estava sendo editado foi excluído. Se salvar, ele será criado como um novo registro.');
+        } else {
+          original = { id: snap.id, ...snap.data() };
+        }
+      } catch (e) {
+        return alert('Não foi possível abrir o item original agora. Tente retomar quando a internet voltar.');
+      }
+    }
+    const dirty = draft.photoDirty === undefined ? !!draft.photo : draft.photoDirty;
+    setEditingItem(original);
+    setNewId(original ? null : (draft.newId || newItemId()));
     setFormProject(draft.formProject || '');
     setFormStage(draft.formStage || '');
     setFormLocation(draft.formLocation || '');
     setDescription(draft.description || '');
     setDiscipline(draft.discipline || '');
     setPhoto(draft.photo || null);
-    setPhotoDirty(!!draft.photo);
+    setPhotoDirty(dirty);
     setPendingDraft(null);
     setView('form');
+    if (original && !dirty && !draft.photo) await loadPhotoIntoForm(original);
   };
 
   const discardDraft = () => {
@@ -658,65 +756,81 @@ export default function App() {
     if (!photo || !description || !discipline || !formProject || !formStage || !formLocation) {
       return alert('Preencha todos os campos e selecione a obra/etapa/local.');
     }
+    if (savingRef.current) return;   // toque duplo no botão
+    savingRef.current = true;
     setSaving(true);
+
+    const itemId = editingItem ? editingItem.id : (newId || newItemId());
+    const draftBackup = {
+      formProject, formStage, formLocation, description, discipline, photo, photoDirty,
+      editingId: editingItem ? editingItem.id : null, newId: editingItem ? null : itemId
+    };
     try {
       const changedPhoto = photoDirty || !editingItem;
-      let fullPhoto = null;
+      const now = new Date().toISOString();
+      const itemRef = doc(db, collectionPath, itemId);
+      const batch = writeBatch(db);   // item e foto entram juntos, ou nenhum dos dois
       let thumb = null;
       if (changedPhoto) {
-        fullPhoto = await fitDocumentLimit(photo);
+        const fullPhoto = await fitDocumentLimit(photo);
         thumb = await resizeToDataUrl(fullPhoto, THUMB_MAX, THUMB_QUALITY);
+        batch.set(doc(db, photosPath, itemId), editingItem
+          ? { photoUrl: fullPhoto, updatedAt: now }
+          : { photoUrl: fullPhoto, createdAt: now });
       }
 
       if (editingItem) {
         const payload = {
           description, discipline,
           projectId: formProject, stageId: formStage, locationId: formLocation,
-          updatedAt: new Date().toISOString(),
-          updatedBy: userEmail
+          updatedAt: now, updatedBy: userEmail
         };
         if (changedPhoto) {
           payload.thumbUrl = thumb;
           payload.photoUrl = deleteField();   // some do registro leve
         }
-        await updateDoc(doc(db, collectionPath, editingItem.id), payload);
-        if (changedPhoto) {
-          await setDoc(doc(db, photosPath, editingItem.id), {
-            photoUrl: fullPhoto, updatedAt: new Date().toISOString()
-          });
-        }
+        batch.update(itemRef, payload);
       } else {
-        const ref = await addDoc(collection(db, collectionPath), {
+        batch.set(itemRef, {
           projectId: formProject, stageId: formStage, locationId: formLocation,
           description, discipline,
           thumbUrl: thumb,
-          createdAt: new Date().toISOString(),
+          createdAt: now,
           authorEmail: userEmail,
           managerApproved: false,
           partnerFixed: false
         });
-        await setDoc(doc(db, photosPath, ref.id), {
-          photoUrl: fullPhoto, createdAt: new Date().toISOString()
-        });
       }
+
+      // Não espera a internet: basta estar gravado no aparelho. O envio
+      // continua em segundo plano e, se o servidor recusar, o rascunho volta.
+      let movedOn = false;
+      const sent = batch.commit();
+      sent.catch((e) => {
+        if (!movedOn) return;
+        writeDraft(draftBackup);
+        setPendingDraft(draftBackup);
+        alert('O servidor recusou um registro: ' + e.message + '\n\nEle voltou como rascunho para você tentar de novo.');
+      });
+      await Promise.race([sent, getDocFromCache(itemRef)]);
+      movedOn = true;
 
       resetForm();
       setView('list');
     } catch (e) {
       alert('Erro ao guardar item: ' + e.message);
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
-  const deleteItem = async (item) => {
+  const deleteItem = (item) => {
     if (!window.confirm('Apagar permanentemente?')) return;
-    try {
-      await deleteDoc(doc(db, collectionPath, item.id));
-      try { await deleteDoc(doc(db, photosPath, item.id)); } catch (e) { /* pode não existir */ }
-    } catch (e) {
-      alert('Erro ao apagar: ' + e.message);
-    }
+    const batch = writeBatch(db);
+    batch.delete(doc(db, collectionPath, item.id));
+    batch.delete(doc(db, photosPath, item.id));
+    batch.commit().catch(e => alert('Erro ao apagar: ' + e.message));
   };
 
   const togglePartnerFixed = (item) => {
@@ -749,14 +863,15 @@ export default function App() {
   };
 
   const deleteProjectCascade = async (project) => {
+    if (!requireOnline()) return;
     if (!window.confirm(
       `Excluir a obra "${project.name}"?\n\nIsto apaga também todas as etapas, locais e vistorias dela. Esta ação não pode ser desfeita.`
     )) return;
     try {
       const [itemsSnap, stagesSnap, locsSnap] = await Promise.all([
-        getDocs(query(collection(db, collectionPath), where('projectId', '==', project.id))),
-        getDocs(query(collection(db, 'custom_stages'), where('projectId', '==', project.id))),
-        getDocs(query(collection(db, 'custom_locations'), where('projectId', '==', project.id)))
+        getDocsFresh(query(collection(db, collectionPath), where('projectId', '==', project.id))),
+        getDocsFresh(query(collection(db, 'custom_stages'), where('projectId', '==', project.id))),
+        getDocsFresh(query(collection(db, 'custom_locations'), where('projectId', '==', project.id)))
       ]);
       const refs = [
         ...itemsSnap.docs.map(d => d.ref),
@@ -776,11 +891,12 @@ export default function App() {
   };
 
   const deleteStageCascade = async (stage) => {
+    if (!requireOnline()) return;
     if (!window.confirm(`Excluir a etapa "${stage.name}"?\n\nIsto apaga também os locais e as vistorias dela.`)) return;
     try {
       const [itemsSnap, locsSnap] = await Promise.all([
-        getDocs(query(collection(db, collectionPath), where('stageId', '==', stage.id))),
-        getDocs(query(collection(db, 'custom_locations'), where('stageId', '==', stage.id)))
+        getDocsFresh(query(collection(db, collectionPath), where('stageId', '==', stage.id))),
+        getDocsFresh(query(collection(db, 'custom_locations'), where('stageId', '==', stage.id)))
       ]);
       const refs = [
         ...itemsSnap.docs.map(d => d.ref),
@@ -793,6 +909,127 @@ export default function App() {
     } catch (e) {
       alert('Erro ao excluir a etapa: ' + e.message);
     }
+  };
+
+  /* ---------------- Renomear, excluir local e arquivar ----------------
+   * Essas ações mexem em muitos registros de uma vez, por isso só rodam
+   * com internet e leem a lista completa direto do servidor. */
+  const requireOnline = () => {
+    if (navigator.onLine !== false) return true;
+    alert('Esta ação precisa de internet. Tente de novo quando a conexão voltar.');
+    return false;
+  };
+
+  const askName = (label, current) => {
+    const name = window.prompt(label, current);
+    if (!name || !name.trim() || name.trim() === current) return null;
+    return name.trim();
+  };
+
+  const renameProject = async (project) => {
+    const name = askName('Novo nome da obra:', project.name);
+    if (!name || !requireOnline()) return;
+    if (ALL_PROJECTS.some(p => p.id !== project.id && sameName(p.name, name))) return alert('Já existe uma obra com esse nome.');
+    try { await setDoc(doc(db, 'custom_projects', project.id), { name }, { merge: true }); }
+    catch (e) { alert('Erro ao renomear a obra: ' + e.message); }
+  };
+
+  const renameStage = async (stage) => {
+    const name = askName('Novo nome da etapa:', stage.name);
+    if (!name || !requireOnline()) return;
+    if (getStages(selectedProject.id).some(s => s.id !== stage.id && sameName(s.name, name))) return alert('Já existe uma etapa com esse nome nesta obra.');
+    try { await setDoc(doc(db, 'custom_stages', stage.id), { projectId: selectedProject.id, name }, { merge: true }); }
+    catch (e) { alert('Erro ao renomear a etapa: ' + e.message); }
+  };
+
+  const itemsOfLocation = async (stage, name) => {
+    const snap = await getDocsFresh(query(collection(db, collectionPath), where('stageId', '==', stage.id)));
+    return snap.docs.filter(d => d.data().locationId === name);
+  };
+
+  // As vistorias guardam o nome do local, então o novo nome vai para todas.
+  const renameLocation = async (stage, oldName) => {
+    const name = askName('Novo nome do local:', oldName);
+    if (!name || !requireOnline()) return;
+    if (getLocations(stage).some(l => l !== oldName && sameName(l, name))) return alert('Já existe um local com esse nome nesta etapa.');
+    setBusy('Renomeando local...');
+    try {
+      const refs = (await itemsOfLocation(stage, oldName)).map(d => d.ref);
+      for (let i = 0; i < refs.length; i += 400) {
+        const batch = writeBatch(db);
+        refs.slice(i, i + 400).forEach(ref => batch.update(ref, { locationId: name }));
+        await batch.commit();
+      }
+      // O cadastro muda por último: se algo falhar antes, basta repetir.
+      const batch = writeBatch(db);
+      const registered = customLocations.filter(l => l.stageId === stage.id && l.name === oldName);
+      registered.forEach(l => batch.update(doc(db, 'custom_locations', l.id), { name }));
+      if ((stage.locations || []).includes(oldName)) {
+        batch.set(doc(db, 'custom_stages', stage.id), {
+          projectId: selectedProject.id, name: stage.name, hiddenLocations: arrayUnion(oldName)
+        }, { merge: true });
+        if (registered.length === 0) {
+          batch.set(doc(collection(db, 'custom_locations')), { projectId: selectedProject.id, stageId: stage.id, name });
+        }
+      }
+      await batch.commit();
+    } catch (e) {
+      alert('Erro ao renomear o local: ' + e.message);
+    } finally { setBusy(''); }
+  };
+
+  const deleteLocation = async (stage, name) => {
+    if (!requireOnline()) return;
+    setBusy('Verificando vistorias do local...');
+    try {
+      const found = await itemsOfLocation(stage, name);
+      setBusy('');
+      const detail = found.length === 0
+        ? 'Não há vistorias neste local.'
+        : `ATENÇÃO: isto apaga também ${found.length} vistoria(s) com foto. Se o problema é só o nome, use o lápis para renomear.`;
+      if (!window.confirm(`Excluir o local "${name}"?\n\n${detail}\n\nEsta ação não pode ser desfeita.`)) return;
+      setBusy('Excluindo local...');
+      await deleteDocsInChunks(found.flatMap(d => [d.ref, doc(db, photosPath, d.id)]));
+      const batch = writeBatch(db);
+      customLocations.filter(l => l.stageId === stage.id && l.name === name)
+        .forEach(l => batch.delete(doc(db, 'custom_locations', l.id)));
+      if ((stage.locations || []).includes(name)) {
+        batch.set(doc(db, 'custom_stages', stage.id), {
+          projectId: selectedProject.id, name: stage.name, hiddenLocations: arrayUnion(name)
+        }, { merge: true });
+      }
+      await batch.commit();
+    } catch (e) {
+      alert('Erro ao excluir o local: ' + e.message);
+    } finally { setBusy(''); }
+  };
+
+  const setProjectArchived = async (project, archived) => {
+    if (!requireOnline()) return;
+    if (archived) {
+      const pending = items.filter(i => i.projectId === project.id && !i.managerApproved).length;
+      if (!window.confirm(
+        `Arquivar a obra "${project.name}"?\n\n`
+        + (pending > 0 ? `Ela ainda tem ${pending} item(ns) pendente(s).\n\n` : '')
+        + 'Ela sai das listas e do acesso dos fornecedores. Nada é apagado: vistorias, fotos e PDF continuam em Obras arquivadas, e dá para reativar quando quiser.'
+      )) return;
+    }
+    try {
+      await setDoc(doc(db, 'custom_projects', project.id), {
+        name: project.name, archived,
+        archivedAt: archived ? new Date().toISOString() : null,
+        archivedBy: archived ? userEmail : null
+      }, { merge: true });
+      setEditMode(false);
+    } catch (e) { alert('Erro ao arquivar: ' + e.message); }
+  };
+
+  const handleLogout = () => {
+    const waiting = items.filter(i => i.pendingSync).length;
+    if (waiting > 0 && !window.confirm(
+      `Ainda há ${waiting} registro(s) que não subiram para o servidor. Eles só sobem quando você entrar de novo neste aparelho com o mesmo e-mail.\n\nSair mesmo assim?`
+    )) return;
+    signOut(auth);
   };
 
   /* ---------------- Otimização das vistorias antigas ----------------
@@ -814,7 +1051,7 @@ export default function App() {
       for (;;) {
         const parts = [collection(db, collectionPath), orderBy(documentId()), limit(MIGRATION_CHUNK)];
         if (cursor) parts.push(startAfter(cursor));
-        const snap = await getDocs(query(...parts));
+        const snap = await getDocsFresh(query(...parts));
         if (snap.empty) break;
         cursor = snap.docs[snap.docs.length - 1];
 
@@ -823,10 +1060,12 @@ export default function App() {
           const data = d.data();
           if (!isDataUrl(data.photoUrl)) continue;   // já convertido
           const thumb = await resizeToDataUrl(data.photoUrl, THUMB_MAX, THUMB_QUALITY);
-          await setDoc(doc(db, photosPath, d.id), {
+          const batch = writeBatch(db);
+          batch.set(doc(db, photosPath, d.id), {
             photoUrl: data.photoUrl, migratedAt: new Date().toISOString()
           });
-          await updateDoc(d.ref, { thumbUrl: thumb, photoUrl: deleteField() });
+          batch.update(d.ref, { thumbUrl: thumb, photoUrl: deleteField() });
+          await batch.commit();
           converted++;
           setMigration({ done: seen, converted, running: true });
         }
@@ -887,9 +1126,9 @@ export default function App() {
       <h2 className="section-title">Configurações de Acesso</h2>
       <p className="text-muted mb-0" style={{ fontSize: '14px' }}>Selecione uma obra para adicionar os fornecedores autorizados.</p>
       <div className="form-group" style={{ marginTop: '16px' }}>
-        <select className="form-input" value={configProject?.id || ''} onChange={(e) => setConfigProject(ALL_PROJECTS.find(p => p.id === e.target.value) || null)}>
+        <select className="form-input" value={configProject?.id || ''} onChange={(e) => setConfigProject(ACTIVE_PROJECTS.find(p => p.id === e.target.value) || null)}>
           <option value="">Selecione a Obra...</option>
-          {ALL_PROJECTS.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+          {ACTIVE_PROJECTS.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
         </select>
       </div>
       {configProject && (
@@ -966,16 +1205,8 @@ export default function App() {
     if (statusFilter === 'completed') filteredItems = filteredItems.filter(i => i.managerApproved);
     if (pickedDisciplines.length > 0) filteredItems = filteredItems.filter(i => pickedDisciplines.includes(i.discipline));
 
-    const availableStages = selectedProject
-      ? [...(STAGES[selectedProject.id] || []), ...customStages.filter(s => s.projectId === selectedProject.id)]
-      : [];
-
-    const availableLocations = selectedStage
-      ? Array.from(new Set([
-        ...(selectedStage.locations || []),
-        ...customLocations.filter(l => l.stageId === selectedStage.id).map(l => l.name)
-      ]))
-      : [];
+    const availableStages = selectedProject ? getStages(selectedProject.id) : [];
+    const availableLocations = getLocations(selectedStage && (availableStages.find(s => s.id === selectedStage.id) || selectedStage));
 
     const doneCount = filteredItems.filter(i => i.managerApproved).length;
     const shownItems = filteredItems.slice(0, visibleCount);
@@ -1019,6 +1250,12 @@ export default function App() {
           <button onClick={handlePrint} className="btn-secondary"><Printer size={16} /> PDF</button>
         </div>
 
+        {readOnly && (
+          <div className="role-warning hide-print">
+            <strong>Obra arquivada.</strong> Aberta só para consulta e PDF.
+          </div>
+        )}
+
         <div className="filter-panel hide-print">
           <div className="filter-title"><Filter size={16} /> Buscar Vistorias</div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
@@ -1030,6 +1267,7 @@ export default function App() {
                     setSelectedProject(p || null); setSelectedStage(null); setSelectedLocation(null);
                   }}>
                     <option value="all">Todas as Obras</option>
+                    {readOnly && <option value={selectedProject.id}>{selectedProject.name} (arquivada)</option>}
                     {visibleProjects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
                   </select>
                   <select style={{ flex: 1 }} value={selectedStage?.id || 'all'} onChange={e => {
@@ -1099,7 +1337,7 @@ export default function App() {
                   <div className="item-content">
                     <div className="item-header-row">
                       <span className="tag-discipline">{item.discipline}</span>
-                      {role === 'manager' && !item.managerApproved && (
+                      {role === 'manager' && !item.managerApproved && !readOnly && (
                         <div className="item-actions-top hide-print">
                           <button onClick={() => editItem(item)} className="btn-edit"><Pencil size={16} /></button>
                           <button onClick={() => deleteItem(item)} className="btn-delete"><Trash2 size={16} /></button>
@@ -1107,6 +1345,9 @@ export default function App() {
                       )}
                     </div>
                     <p className="item-desc">{item.description}</p>
+                    {item.pendingSync && (
+                      <p className="item-sync hide-print"><UploadCloud size={13} /> Salvo no aparelho, aguardando envio</p>
+                    )}
 
                     {!selectedLocation && (
                       <p className="item-meta">
@@ -1120,11 +1361,11 @@ export default function App() {
                     </span>
 
                     <div className="item-status-row hide-print">
-                      <button onClick={() => togglePartnerFixed(item)} disabled={item.managerApproved}
+                      <button onClick={() => togglePartnerFixed(item)} disabled={item.managerApproved || readOnly}
                         className={`check-btn ${item.partnerFixed ? 'checked-partner' : ''}`}>
                         {item.partnerFixed ? <CheckCircle size={16} /> : <Circle size={16} />} Parceiro
                       </button>
-                      <button onClick={() => toggleManagerApproved(item)} disabled={role !== 'manager'}
+                      <button onClick={() => toggleManagerApproved(item)} disabled={role !== 'manager' || readOnly}
                         className={`check-btn ${item.managerApproved ? 'checked-manager' : ''}`}>
                         {item.managerApproved ? <CheckCircle size={16} /> : <Circle size={16} />} OK Gerente
                       </button>
@@ -1146,6 +1387,8 @@ export default function App() {
   };
 
   const handleBack = () => {
+    setEditMode(false);
+    if (view === 'archived') { setView('projects'); return; }
     if (view === 'form') setView('list');
     else if (view === 'list' && drillMode && selectedLocation) { setSelectedLocation(null); setView('locations'); }
     else if (view === 'list') setView('projects');
@@ -1155,11 +1398,20 @@ export default function App() {
   };
 
   const goTo = (nextView) => {
+    setEditMode(false);
     setView(nextView);
     setDrillMode(false);
     setSelectedProject(null); setSelectedStage(null); setSelectedLocation(null);
   };
 
+  // Versão atual da etapa aberta (o cadastro pode ter mudado depois do clique).
+  const liveStage = selectedStage && (getStages(selectedProject?.id).find(s => s.id === selectedStage.id) || selectedStage);
+  const waitingSync = items.filter(i => i.pendingSync).length;
+  const editToggle = role === 'manager' && !readOnly && (
+    <button className="btn-secondary" onClick={() => setEditMode(m => !m)}>
+      {editMode ? 'Concluir' : <><Pencil size={14} /> Editar</>}
+    </button>
+  );
   const approvedCount = items.filter(i => i.managerApproved).length;
 
   return (
@@ -1246,9 +1498,23 @@ export default function App() {
               {role === 'manager' ? 'Gerente' : 'Parceiro'}
             </span>
           </div>
-          <button onClick={() => signOut(auth)} className="btn-logout" title="Sair"><LogOut size={20} /></button>
+          <button onClick={handleLogout} className="btn-logout" title="Sair"><LogOut size={20} /></button>
         </div>
       </header>
+
+      {!online && (
+        <div className="net-bar hide-print">
+          <WifiOff size={16} />
+          <span>Sem internet. Pode continuar: os registros ficam salvos no aparelho e sobem quando a conexão voltar.</span>
+        </div>
+      )}
+      {online && waitingSync > 0 && (
+        <div className="net-bar sending hide-print">
+          <UploadCloud size={16} />
+          <span>Enviando {waitingSync} registro{waitingSync > 1 ? 's' : ''}. Mantenha o app aberto até terminar.</span>
+        </div>
+      )}
+      {busy && <div className="busy-cover"><p>{busy}</p></div>}
 
       {pendingDraft && view !== 'form' && (
         <div className="draft-bar hide-print">
@@ -1287,6 +1553,12 @@ export default function App() {
               </div>
             </div>
 
+            {role === 'manager' && ARCHIVED_PROJECTS.length > 0 && (
+              <p className="text-muted" style={{ fontSize: '13px' }}>
+                Números das obras ativas. As arquivadas ({ARCHIVED_PROJECTS.length}) não entram na conta.
+              </p>
+            )}
+
             {role !== 'manager' && visibleProjects.length === 0 && (
               <div className="role-warning">
                 <strong>Nenhuma obra liberada para o seu acesso ainda.</strong> Peça ao gerente de
@@ -1304,19 +1576,22 @@ export default function App() {
 
         {view === 'projects' && (
           <div className="page-container fade-in">
-            <h2 className="section-title">Selecione a Obra</h2>
+            <div className="list-header"><h2 className="section-title">Selecione a Obra</h2>{editToggle}</div>
             <div className="list-group">
               {visibleProjects.map(p => {
-                const isCustom = customProjects.some(cp => cp.id === p.id);
                 return (
                   <div key={p.id} className="list-item-wrapper">
                     <button className="list-item" onClick={() => { setSelectedProject(p); setView('stages'); }}>
                       <span className="icon-blue"><Building2 size={24} /></span> {p.name}
                     </button>
-                    {isCustom && role === 'manager' && (
-                      <button onClick={() => deleteProjectCascade(p)} className="btn-delete-item" title="Excluir obra">
-                        <Trash2 size={20} />
-                      </button>
+                    {editMode && (
+                      <>
+                        <button onClick={() => renameProject(p)} className="btn-tool-item" title="Renomear obra" aria-label="Renomear obra"><Pencil size={18} /></button>
+                        <button onClick={() => setProjectArchived(p, true)} className="btn-tool-item" title="Arquivar obra" aria-label="Arquivar obra"><Archive size={18} /></button>
+                        {!isBuiltInProject(p.id) && (
+                          <button onClick={() => deleteProjectCascade(p)} className="btn-delete-item" title="Excluir obra" aria-label="Excluir obra"><Trash2 size={18} /></button>
+                        )}
+                      </>
                     )}
                   </div>
                 );
@@ -1333,23 +1608,54 @@ export default function App() {
                   <span>+ Adicionar Nova Obra</span>
                 </button>
               )}
+              {role === 'manager' && ARCHIVED_PROJECTS.length > 0 && (
+                <button className="list-item archived-link" onClick={() => { setEditMode(false); setView('archived'); }}>
+                  <Archive size={20} /> Obras arquivadas ({ARCHIVED_PROJECTS.length})
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {view === 'archived' && role === 'manager' && (
+          <div className="page-container fade-in">
+            <h2 className="section-title">Obras Arquivadas</h2>
+            <div className="list-group">
+              {ARCHIVED_PROJECTS.map(p => (
+                <div key={p.id} className="list-item-wrapper">
+                  <button className="list-item" onClick={() => {
+                    setSelectedProject(p); setSelectedStage(null); setSelectedLocation(null);
+                    setStatusFilter('all'); setPickedDisciplines([]);
+                    setDrillMode(false); setView('list');
+                  }}>
+                    <Archive size={20} />
+                    <span>{p.name}
+                      {p.archivedAt && <small className="archived-date">Arquivada em {new Date(p.archivedAt).toLocaleDateString('pt-BR')}</small>}
+                    </span>
+                  </button>
+                  <button onClick={() => setProjectArchived(p, false)} className="btn-tool-item wide">Reativar</button>
+                </div>
+              ))}
+              {ARCHIVED_PROJECTS.length === 0 && <p className="empty-state">Nenhuma obra arquivada.</p>}
             </div>
           </div>
         )}
 
         {view === 'stages' && selectedProject && (
           <div className="page-container fade-in">
-            <h2 className="section-title">{selectedProject.name} - Etapas</h2>
+            <div className="list-header"><h2 className="section-title">{selectedProject.name} - Etapas</h2>{editToggle}</div>
             <div className="list-group">
-              {[...(STAGES[selectedProject.id] || []), ...customStages.filter(s => s.projectId === selectedProject.id)].map(s => {
-                const isCustom = customStages.some(cs => cs.id === s.id);
+              {getStages(selectedProject.id).map(s => {
                 return (
                   <div key={s.id} className="list-item-wrapper">
                     <button className="list-item" onClick={() => { setSelectedStage(s); setView('locations'); }}>{s.name}</button>
-                    {isCustom && role === 'manager' && (
-                      <button onClick={() => deleteStageCascade(s)} className="btn-delete-item" title="Excluir etapa">
-                        <Trash2 size={20} />
-                      </button>
+                    {editMode && (
+                      <>
+                        <button onClick={() => renameStage(s)} className="btn-tool-item" title="Renomear etapa" aria-label="Renomear etapa"><Pencil size={18} /></button>
+                        {!isBuiltInStage(s.id) && (
+                          <button onClick={() => deleteStageCascade(s)} className="btn-delete-item" title="Excluir etapa" aria-label="Excluir etapa"><Trash2 size={18} /></button>
+                        )}
+                      </>
                     )}
                   </div>
                 );
@@ -1371,18 +1677,24 @@ export default function App() {
 
         {view === 'locations' && selectedStage && (
           <div className="page-container fade-in">
-            <h2 className="section-title">{selectedStage.name} - Locais</h2>
+            <div className="list-header"><h2 className="section-title">{selectedStage.name} - Locais</h2>{editToggle}</div>
             <div className="grid-locations">
-              {Array.from(new Set([
-                ...(selectedStage.locations || []),
-                ...customLocations.filter(l => l.stageId === selectedStage.id).map(l => l.name)
-              ])).map(l => (
+              {getLocations(liveStage).map(l => (editMode ? (
+                <div key={l} className="location-card editing">
+                  <span>{l}</span>
+                  <div className="location-tools">
+                    <button onClick={() => renameLocation(liveStage, l)} aria-label={`Renomear ${l}`}><Pencil size={18} /></button>
+                    <button onClick={() => deleteLocation(liveStage, l)} className="danger" aria-label={`Excluir ${l}`}><Trash2 size={18} /></button>
+                  </div>
+                </div>
+              ) : (
                 <button key={l} className="location-card" onClick={() => { setSelectedLocation(l); setDrillMode(true); setView('list'); }}>{l}</button>
-              ))}
+              )))}
               {role === 'manager' && (
                 <button className="location-card dashed" onClick={async () => {
                   const name = window.prompt('Nome do novo local (Ex: Quarto 101):');
                   if (name && name.trim()) {
+                    if (getLocations(liveStage).some(l => sameName(l, name))) { alert('Já existe um local com esse nome nesta etapa.'); return; }
                     try {
                       await addDoc(collection(db, 'custom_locations'), {
                         projectId: selectedProject.id, stageId: selectedStage.id, name: name.trim()
@@ -1401,15 +1713,9 @@ export default function App() {
         {view === 'settings' && role === 'manager' && renderSettings()}
 
         {view === 'form' && !isMarking && (() => {
-          const availableFormStages = formProject
-            ? [...(STAGES[formProject] || []), ...customStages.filter(s => s.projectId === formProject)]
-            : [];
-          const selectedFormStageObj = availableFormStages.find(s => s.id === formStage);
-          const availableFormLocations = Array.from(new Set([
-            ...(selectedFormStageObj?.locations || []),
-            ...customLocations.filter(l => l.stageId === formStage).map(l => l.name)
-          ]));
-          const formProjects = role === 'manager' ? ALL_PROJECTS : visibleProjects;
+          const availableFormStages = formProject ? getStages(formProject) : [];
+          const availableFormLocations = getLocations(availableFormStages.find(s => s.id === formStage));
+          const formProjects = visibleProjects;
 
           return (
             <div className="page-container fade-in">
@@ -1479,7 +1785,7 @@ export default function App() {
         })()}
       </main>
 
-      {view === 'list' && !isMarking && !lightbox && !cameraOn && (
+      {view === 'list' && !readOnly && !isMarking && !lightbox && !cameraOn && (
         <button className="fab-btn hide-print" onClick={handleNewItem}><Camera size={20} /></button>
       )}
 
@@ -1488,7 +1794,7 @@ export default function App() {
           <button onClick={() => goTo('dashboard')} className={view === 'dashboard' ? 'active' : ''}>
             <BarChart3 size={24} /><span>Status</span>
           </button>
-          <button onClick={() => goTo('projects')} className={['projects', 'stages', 'locations'].includes(view) ? 'active' : ''}>
+          <button onClick={() => goTo('projects')} className={['projects', 'stages', 'locations', 'archived'].includes(view) ? 'active' : ''}>
             <Building2 size={24} /><span>Obras</span>
           </button>
           <button onClick={() => goTo('list')} className={['list', 'form'].includes(view) ? 'active' : ''}>

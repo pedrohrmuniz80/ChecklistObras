@@ -74,6 +74,26 @@ button:disabled { cursor: not-allowed; opacity: 0.6; }
 .location-card:hover { background: #eef2ff; border-color: #6366f1; }
 .location-card.dashed { border-style: dashed; border-color: #cbd5e1; color: #4f46e5; font-weight: 700; background: transparent; }
 
+/* Edição de obras, etapas e locais */
+.list-header { gap: 12px; }
+.list-header .btn-secondary { flex-shrink: 0; min-height: 36px; }
+.btn-tool-item { flex-shrink: 0; width: 46px; border-radius: 12px; border: 1px solid #e2e8f0; background: white; color: #4f46e5; display: flex; align-items: center; justify-content: center; }
+.btn-tool-item:hover { background: #eef2ff; border-color: #6366f1; }
+.btn-tool-item.wide { width: auto; padding: 0 14px; font-weight: 700; font-size: 13px; }
+.location-card.editing { flex-direction: column; gap: 10px; padding: 12px 10px; cursor: default; overflow-wrap: anywhere; text-align: center; }
+.location-tools { display: flex; gap: 8px; }
+.location-tools button { width: 44px; height: 40px; border-radius: 8px; background: #eef2ff; color: #4f46e5; display: flex; align-items: center; justify-content: center; }
+.location-tools button.danger { background: #fef2f2; color: #ef4444; }
+.list-item.archived-link { color: #64748b; background: #f1f5f9; }
+.archived-date { display: block; font-size: 12px; font-weight: 500; color: #64748b; margin-top: 2px; }
+
+/* Conexão e envio */
+.net-bar { background: #1e293b; color: white; padding: 10px 16px; display: flex; align-items: center; gap: 10px; font-size: 13px; font-weight: 600; line-height: 1.4; }
+.net-bar svg { flex-shrink: 0; }
+.net-bar.sending { background: #e0e7ff; color: #3730a3; }
+.item-sync { display: flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 700; color: #b45309; margin-bottom: 8px; }
+.busy-cover { position: fixed; inset: 0; background: rgba(15,23,42,0.6); z-index: 130; display: flex; align-items: center; justify-content: center; color: white; font-weight: 700; padding: 20px; text-align: center; }
+
 /* Filtros */
 .list-header { display: flex; justify-content: space-between; align-items: center; }
 .btn-secondary { display: flex; align-items: center; gap: 4px; background: #eef2ff; color: #4f46e5; padding: 6px 12px; border-radius: 8px; font-weight: 600; font-size: 14px; border: none; cursor: pointer; }
